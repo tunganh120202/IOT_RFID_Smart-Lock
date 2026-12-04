@@ -1,0 +1,488 @@
+[
+  {
+    "id": "flow-iot08-v3",
+    "type": "tab",
+    "label": "RFID Smart Lock v3 - 4 Layers",
+    "disabled": false,
+    "info": "Layer 3: MQTT processing, history and automation rules. Layer 4: built-in web dashboard and e-mail notify (single channel)."
+  },
+  {
+    "id": "mqtt-broker-v3",
+    "type": "mqtt-broker",
+    "name": "HiveMQ public - demo only",
+    "broker": "broker.hivemq.com",
+    "port": "1883",
+    "clientid": "",
+    "autoConnect": true,
+    "usetls": false,
+    "protocolVersion": "4",
+    "keepalive": "60",
+    "cleansession": true,
+    "autoUnsubscribe": true,
+    "birthTopic": "",
+    "birthQos": "0",
+    "birthPayload": "",
+    "birthMsg": {},
+    "closeTopic": "",
+    "closeQos": "0",
+    "closePayload": "",
+    "closeMsg": {},
+    "willTopic": "",
+    "willQos": "0",
+    "willPayload": "",
+    "willMsg": {}
+  },
+  {
+    "id": "comment-up",
+    "type": "comment",
+    "z": "flow-iot08-v3",
+    "name": "TẦNG 2 → 3: MQTT uplink",
+    "info": "State, event, alarm, ACK và availability.",
+    "x": 180,
+    "y": 40,
+    "wires": []
+  },
+  {
+    "id": "mqtt-in-v3",
+    "type": "mqtt in",
+    "z": "flow-iot08-v3",
+    "name": "Uplink wildcard",
+    "topic": "huit/iot08/rfidlock-v3-023fb2/+/+",
+    "qos": "1",
+    "datatype": "auto",
+    "broker": "mqtt-broker-v3",
+    "nl": false,
+    "rap": true,
+    "rh": 0,
+    "inputs": 0,
+    "x": 150,
+    "y": 100,
+    "wires": [
+      [
+        "fn-ingest-v3"
+      ]
+    ]
+  },
+  {
+    "id": "fn-ingest-v3",
+    "type": "function",
+    "z": "flow-iot08-v3",
+    "name": "Validate + model + 4 automation rules",
+    "func": "const TOPIC_PREFIX = \"huit/iot08/rfidlock-v3-023fb2\";\n\nconst topic = String(msg.topic || '');\nconst parts = topic.split('/');\nconst prefixDepth = TOPIC_PREFIX.split('/').length;\nif (parts.length !== prefixDepth + 2 || parts.slice(0, prefixDepth).join('/') !== TOPIC_PREFIX) return null;\n\nconst deviceId = parts[prefixDepth];\nconst kind = parts[prefixDepth + 1];\n// Downlink is skipped on purpose: it carries enroll PINs and command signatures.\n// Keeping it out of debug/history means a leaked history never helps forge a command.\nif (kind === 'cmd') return null;\n\nlet data = msg.payload;\nif (Buffer.isBuffer(data)) data = data.toString('utf8');\nconst rawPayload = typeof data === 'string' ? data : JSON.stringify(data);\nif (kind !== 'availability' && typeof data === 'string') {\n  try { data = JSON.parse(data); }\n  catch (error) { node.warn('Invalid JSON on ' + topic); return null; }\n}\n\nconst now = Date.now();\n\n// Redelivery guard, separate from alert cooldowns: a QoS 1 redelivery or a\n// reconnect flush repeats the exact same bytes on the same topic. Keyed on the\n// bytes rather than event_id because event_id restarts at 1 after every reboot.\nif (kind === 'event' || kind === 'alarm' || kind === 'ack') {\n  const seen = flow.get('seenUplinks') || {};\n  const seenKey = topic + '|' + rawPayload;\n  if (seen[seenKey]) return null;\n  for (const key of Object.keys(seen)) if (now - seen[key] > 600000) delete seen[key];\n  const keys = Object.keys(seen);\n  if (keys.length >= 500) delete seen[keys[0]];\n  seen[seenKey] = now;\n  flow.set('seenUplinks', seen);\n}\n\nfunction parseDaySpec(spec) {\n  const days = new Set();\n  for (const part of String(spec).split(',')) {\n    const trimmed = part.trim();\n    if (!trimmed) continue;\n    const range = trimmed.split('-').map(Number);\n    if (range.length === 2 && !isNaN(range[0]) && !isNaN(range[1])) {\n      for (let d = range[0]; d <= range[1]; d++) days.add(d);\n    } else {\n      const n = Number(trimmed);\n      if (!isNaN(n)) days.add(n);\n    }\n  }\n  return days;\n}\nfunction isOutsideOfficeHours(ts) {\n  const start = env.get('OFFICE_HOURS_START') || '08:00';\n  const end = env.get('OFFICE_HOURS_END') || '18:00';\n  const daysSpec = env.get('OFFICE_DAYS') || '1-5';\n  const date = new Date(ts);\n  const isoWeekday = date.getDay() === 0 ? 7 : date.getDay();\n  const activeDays = parseDaySpec(daysSpec);\n  if (activeDays.size && !activeDays.has(isoWeekday)) return true;\n  const [startH, startM] = start.split(':').map(Number);\n  const [endH, endM] = end.split(':').map(Number);\n  const minutes = date.getHours() * 60 + date.getMinutes();\n  const startMin = startH * 60 + (startM || 0);\n  const endMin = endH * 60 + (endM || 0);\n  return minutes < startMin || minutes >= endMin;\n}\n\nconst model = flow.get('lockModel') || { devices: {}, updated_at: now };\nconst device = model.devices[deviceId] || {\n  device_id: deviceId,\n  base: parts.slice(0, 4).join('/'),\n  online: false,\n  last_seen: 0,\n  state: {},\n  history: []\n};\ndevice.last_seen = now;\n// Refresh base on every valid uplink (topic already matched TOPIC_PREFIX above).\n// A device persisted with an older prefix would otherwise keep a stale base,\n// so downlink commands (device.base + '/cmd') would publish to the wrong topic.\ndevice.base = parts.slice(0, 4).join('/');\nif (kind !== 'availability' || String(data) === 'online') device.online = true;\n\nif (kind === 'state') device.state = data;\nelse if (kind === 'event') device.event = data;\nelse if (kind === 'alarm') device.alarm = data;\nelse if (kind === 'ack') device.ack = data;\nelse if (kind === 'availability') device.online = String(data) === 'online';\nelse return null;\n\nif (kind !== 'state') {\n  device.history = device.history || [];\n  device.history.push({ received_at: now, device_id: deviceId, kind, data });\n  if (device.history.length > 60) device.history = device.history.slice(-60);\n}\nmodel.devices[deviceId] = device;\nmodel.updated_at = now;\nflow.set('lockModel', model);\n\nconst cooldowns = flow.get('alertCooldowns') || {};\nfunction allowed(key, durationMs) {\n  if (now - (cooldowns[key] || 0) < durationMs) return false;\n  cooldowns[key] = now;\n  flow.set('alertCooldowns', cooldowns);\n  return true;\n}\n\n// Every alert carries severity + alert_type so the notify node can build an\n// email subject without parsing the text; the text itself stays for chat channels.\nlet alertText = '';\nlet alertType = '';\nlet severity = 'info';\nif (kind === 'alarm') {\n  // One notification per device per alarm type within 5 minutes; every alarm still lands in history.\n  if (allowed('alarm:' + deviceId + ':' + (data.alarm || 'alarm'), 300000)) {\n    alertText = '🚨 RFID LOCK ' + deviceId + '\\n' + (data.alarm || 'alarm') + ': ' + (data.detail || '');\n    alertType = data.alarm || 'alarm';\n    severity = 'critical';\n  }\n  // Suppress the duplicate state-derived alert while keeping the rule independent.\n  if (data.alarm === 'forced_open') cooldowns['forced:' + deviceId] = now;\n  if (data.alarm === 'authentication_lockout') cooldowns['attack:' + deviceId] = now;\n  flow.set('alertCooldowns', cooldowns);\n} else if (kind === 'availability' && !device.online && allowed('offline:' + deviceId, 60000)) {\n  alertText = '⚠️ RFID LOCK ' + deviceId + ' đã OFFLINE';\n  alertType = 'offline';\n  severity = 'warning';\n} else if (kind === 'state' && data.door === 'open' && data.state !== 'UNLOCKED' && allowed('forced:' + deviceId, 30000)) {\n  // Middleware rule independent from the firmware alarm.\n  alertText = '🚨 Middleware phát hiện cửa mở khi không ở trạng thái UNLOCKED: ' + deviceId;\n  alertType = 'forced_open_middleware';\n  severity = 'critical';\n} else if (kind === 'event' && data.event === 'access') {\n  let strikesAlert = '';\n  if (['unknown_card', 'wrong_pin'].includes(data.result)) {\n    const key = 'denials:' + deviceId;\n    let denials = (flow.get(key) || []).filter(t => now - t < 60000);\n    denials.push(now);\n    flow.set(key, denials);\n    if (denials.length >= 3 && allowed('attack:' + deviceId, 60000)) {\n      strikesAlert = '⚠️ ' + deviceId + ': có ' + denials.length + ' lần xác thực thất bại trong 60 giây';\n    }\n  }\n  if (strikesAlert) {\n    alertText = strikesAlert;\n    alertType = 'auth_failures';\n    severity = 'warning';\n  } else if (isOutsideOfficeHours(now) && allowed('afterhours:' + deviceId, 300000)) {\n    alertText = '🕒 Quẹt thẻ ngoài giờ hành chính: ' + deviceId + ' lúc ' + new Date(now).toISOString();\n    alertType = 'after_hours';\n    severity = 'info';\n  }\n}\n\nconst normalized = {\n  topic,\n  payload: { received_at: now, device_id: deviceId, kind, data }\n};\nconst alert = alertText\n  ? { payload: alertText, device_id: deviceId, alert_kind: kind, alert_type: alertType, severity, data }\n  : null;\nreturn [normalized, alert];\n",
+    "outputs": 2,
+    "timeout": 0,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 430,
+    "y": 100,
+    "wires": [
+      [
+        "debug-normal-v3"
+      ],
+      [
+        "fn-notify-v3"
+      ]
+    ]
+  },
+  {
+    "id": "debug-normal-v3",
+    "type": "debug",
+    "z": "flow-iot08-v3",
+    "name": "Normalized uplink evidence",
+    "active": true,
+    "tosidebar": true,
+    "console": false,
+    "tostatus": false,
+    "complete": "payload",
+    "targetType": "msg",
+    "statusVal": "",
+    "statusType": "auto",
+    "x": 750,
+    "y": 70,
+    "wires": []
+  },
+  {
+    "id": "inject-stale-v3",
+    "type": "inject",
+    "z": "flow-iot08-v3",
+    "name": "Offline check / 15s",
+    "props": [
+      {
+        "p": "payload"
+      }
+    ],
+    "repeat": "15",
+    "crontab": "",
+    "once": true,
+    "onceDelay": 5,
+    "topic": "",
+    "payload": "",
+    "payloadType": "date",
+    "x": 170,
+    "y": 170,
+    "wires": [
+      [
+        "fn-stale-v3"
+      ]
+    ]
+  },
+  {
+    "id": "fn-stale-v3",
+    "type": "function",
+    "z": "flow-iot08-v3",
+    "name": "Rule: heartbeat timeout 35s",
+    "func": "\nconst now = Date.now();\nconst model = flow.get('lockModel') || { devices: {}, updated_at: now };\nconst alerts = [];\nfor (const device of Object.values(model.devices)) {\n  if (device.online && now - device.last_seen > 35000) {\n    device.online = false;\n    device.history = device.history || [];\n    device.history.push({ received_at: now, device_id: device.device_id, kind: 'availability', data: 'stale_timeout' });\n    if (device.history.length > 60) device.history = device.history.slice(-60);\n    alerts.push({\n      payload: '⚠️ RFID LOCK ' + device.device_id + ' không gửi heartbeat quá 35 giây',\n      device_id: device.device_id,\n      alert_kind: 'availability',\n      alert_type: 'heartbeat_timeout',\n      severity: 'warning',\n      data: { last_seen: device.last_seen, timeout_ms: 35000 }\n    });\n  }\n}\nmodel.updated_at = now;\nflow.set('lockModel', model);\nreturn [alerts.length ? alerts : null];\n",
+    "outputs": 1,
+    "timeout": 0,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 440,
+    "y": 170,
+    "wires": [
+      [
+        "fn-notify-v3"
+      ]
+    ]
+  },
+  {
+    "id": "comment-alert",
+    "type": "comment",
+    "z": "flow-iot08-v3",
+    "name": "TỰ ĐỘNG HÓA → EMAIL: forced door · 3 lần sai · offline · ngoài giờ hành chính",
+    "info": "Các rule chạy ở middleware, độc lập với rule cục bộ của ESP32. Kênh cảnh báo duy nhất là Email (SMTP).",
+    "x": 280,
+    "y": 230,
+    "wires": []
+  },
+  {
+    "id": "inject-notify-test-v3",
+    "type": "inject",
+    "z": "flow-iot08-v3",
+    "name": "Test Notify",
+    "props": [
+      {
+        "p": "payload"
+      }
+    ],
+    "repeat": "",
+    "crontab": "",
+    "once": false,
+    "onceDelay": 0.1,
+    "topic": "",
+    "payload": "✅ Kênh cảnh báo Email của RFID Smart Lock hoạt động",
+    "payloadType": "str",
+    "x": 170,
+    "y": 290,
+    "wires": [
+      [
+        "fn-notify-v3"
+      ]
+    ]
+  },
+  {
+    "id": "fn-notify-v3",
+    "type": "function",
+    "z": "flow-iot08-v3",
+    "name": "Notify: Email / debug",
+    "func": "\nconst alertText = String(msg.payload);\n// Email là kênh cảnh báo duy nhất của hệ thống (lý do chọn: xem README mục 2).\n// SMTP host/port/user/pass live on the e-mail node itself as EMAIL_SMTP_* env placeholders\n// (Node-RED substitutes them at deploy); this node only decides whether to route and\n// builds recipient/subject/body. All five must be set for the channel to be on.\nconst emailSmtpHost = env.get('EMAIL_SMTP_HOST');\nconst emailSmtpPort = env.get('EMAIL_SMTP_PORT');\nconst emailSmtpUser = env.get('EMAIL_SMTP_USER');\nconst emailSmtpPass = env.get('EMAIL_SMTP_PASS');\nconst emailTo = env.get('EMAIL_TO');\n\nconst outputs = [null, null];\nlet dispatched = false;\n\nif (emailSmtpHost && emailSmtpPort && emailSmtpUser && emailSmtpPass && emailTo) {\n  // The \"Test Notify\" inject carries only payload; every real alert carries these fields.\n  const severity = String(msg.severity || 'info');\n  const alertType = String(msg.alert_type || 'test');\n  const deviceLabel = msg.device_id ? String(msg.device_id) : 'không rõ';\n  const severityText = { critical: 'NGHIÊM TRỌNG', warning: 'CẢNH BÁO', info: 'THÔNG TIN' }[severity] || severity.toUpperCase();\n  // Fixed UTC+7 by hand: no dependency on the container's TZ or ICU data.\n  const vn = new Date(Date.now() + 7 * 3600 * 1000).toISOString();\n  const timestamp = vn.slice(11, 19) + ' ' + vn.slice(8, 10) + '/' + vn.slice(5, 7) + '/' + vn.slice(0, 4) + ' (GMT+7)';\n  const lines = [\n    'Hệ thống RFID Smart Lock ghi nhận sự kiện cần chú ý.',\n    '',\n    'Thời gian: ' + timestamp,\n    'Thiết bị: ' + deviceLabel,\n    'Mức độ: ' + severityText,\n    'Loại sự kiện: ' + alertType,\n    '',\n    'Nội dung cảnh báo:',\n    alertText\n  ];\n  if (msg.data !== undefined && msg.data !== null) {\n    lines.push('', 'Dữ liệu liên quan:', typeof msg.data === 'string' ? msg.data : JSON.stringify(msg.data, null, 2));\n  }\n  lines.push('', 'Thư này được gửi tự động từ Node-RED, không trả lời thư này.');\n  outputs[0] = {\n    to: emailTo,\n    topic: '[RFIDLOCK][' + severity.toUpperCase() + '][' + alertType + '] ' + deviceLabel,\n    payload: lines.join('\\n'),\n    device_id: msg.device_id,\n    severity,\n    alert_type: alertType\n  };\n  dispatched = true;\n}\nif (!dispatched) {\n  outputs[1] = { payload: { notify: 'debug', reason: 'no channel configured (set EMAIL_SMTP_HOST/EMAIL_SMTP_PORT/EMAIL_SMTP_USER/EMAIL_SMTP_PASS/EMAIL_TO)', alert: alertText } };\n}\nreturn outputs;\n",
+    "outputs": 2,
+    "timeout": 0,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 470,
+    "y": 290,
+    "wires": [
+      [
+        "email-v3"
+      ],
+      [
+        "debug-notify-skip-v3"
+      ]
+    ]
+  },
+  {
+    "id": "email-v3",
+    "type": "e-mail",
+    "z": "flow-iot08-v3",
+    "name": "",
+    "dname": "Email SMTP (env)",
+    "server": "${EMAIL_SMTP_HOST}",
+    "port": "${EMAIL_SMTP_PORT}",
+    "authtype": "BASIC",
+    "saslformat": true,
+    "token": "",
+    "secure": false,
+    "tls": true,
+    "credentials": {
+      "userid": "${EMAIL_SMTP_USER}",
+      "password": "${EMAIL_SMTP_PASS}"
+    },
+    "x": 750,
+    "y": 270,
+    "wires": []
+  },
+  {
+    "id": "debug-notify-skip-v3",
+    "type": "debug",
+    "z": "flow-iot08-v3",
+    "name": "Notify disabled / reason",
+    "active": true,
+    "tosidebar": true,
+    "console": false,
+    "tostatus": false,
+    "complete": "payload",
+    "targetType": "msg",
+    "statusVal": "",
+    "statusType": "auto",
+    "x": 760,
+    "y": 320,
+    "wires": []
+  },
+  {
+    "id": "comment-app",
+    "type": "comment",
+    "z": "flow-iot08-v3",
+    "name": "TẦNG 4: Web Dashboard không cần cài palette",
+    "info": "Mở /rfidlock trên máy chạy Node-RED.",
+    "x": 220,
+    "y": 400,
+    "wires": []
+  },
+  {
+    "id": "http-dashboard-v3",
+    "type": "http in",
+    "z": "flow-iot08-v3",
+    "name": "Dashboard page",
+    "url": "/rfidlock",
+    "method": "get",
+    "upload": false,
+    "swaggerDoc": "",
+    "x": 150,
+    "y": 460,
+    "wires": [
+      [
+        "template-dashboard-v3"
+      ]
+    ]
+  },
+  {
+    "id": "template-dashboard-v3",
+    "type": "template",
+    "z": "flow-iot08-v3",
+    "name": "RFID Lock dashboard HTML",
+    "field": "payload",
+    "fieldType": "msg",
+    "format": "handlebars",
+    "syntax": "plain",
+    "template": "<!doctype html>\n<html lang=\"vi\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <title>RFID Smart Lock | HUIT IoT 08</title>\n  <style>/* ------------------------------------------------------------------\n   RFID Smart Lock dashboard — styles\n   Mọi màu đi qua biến. Chỉ --accent là màu bão hòa và nó đổi theo\n   [data-state] / [data-online] trên <body>. JS không đụng class màu.\n   Mọi trạng thái đều có icon + chữ; màu chỉ là lớp bổ sung.\n   ------------------------------------------------------------------ */\n\n:root {\n  color-scheme: dark;\n  --bg: #141413;\n  --panel: #1c1c1b;\n  --panel-2: #232322;\n  --line: rgba(255, 255, 255, 0.08);\n  --line-strong: rgba(255, 255, 255, 0.22);\n  --text: #f0efec;\n  --muted: #a3a29d;\n  --skel: rgba(255, 255, 255, 0.10);\n  --backdrop: rgba(0, 0, 0, 0.6);\n\n  /* Mặc định (chưa có dữ liệu) = xám, không bão hòa */\n  --accent: #6b6a66;\n  --accent-ink: #f0efec;\n\n  --font-ui: system-ui, -apple-system, \"Segoe UI\", Roboto, \"Helvetica Neue\", Arial, sans-serif;\n  --font-mono: ui-monospace, \"SF Mono\", Menlo, Consolas, \"Liberation Mono\", monospace;\n\n  --dur-fast: 80ms;\n  --dur-ui: 200ms;\n  --dur-state: 400ms;\n\n  --rail-w: 300px;\n  --rail-w-collapsed: 64px;\n  --radius: 6px;\n  --tap: 44px;\n}\n\n/* Thang độ sáng cách nhau rõ để thang xám vẫn phân biệt được:\n   ALARM (tối nhất, chữ sáng) < MẤT KẾT NỐI < ĐÃ KHÓA < KHÓA TẠM < ĐANG MỞ (sáng nhất) */\n[data-state=\"LOCKED\"]   { --accent: #5b8def; --accent-ink: #141413; }\n[data-state=\"UNLOCKED\"] { --accent: #e5c94a; --accent-ink: #141413; }\n[data-state=\"LOCKOUT\"]  { --accent: #f0973a; --accent-ink: #141413; }\n[data-state=\"ALARM\"]    { --accent: #a51818; --accent-ink: #f0efec; }\n/* Offline ghi đè mọi state: tin quan trọng nhất phải thắng */\n[data-online=\"false\"]   { --accent: #6b6a66; --accent-ink: #f0efec; }\n\n/* Chế độ sáng: theo hệ điều hành, hoặc người dùng chọn tay qua data-theme */\n@media (prefers-color-scheme: light) {\n  body:not([data-theme=\"dark\"]) {\n    color-scheme: light;\n    --bg: #f4f3ef;\n    --panel: #ffffff;\n    --panel-2: #f8f7f3;\n    --line: rgba(0, 0, 0, 0.10);\n    --line-strong: rgba(0, 0, 0, 0.28);\n    --text: #1a1a18;\n    --muted: #5f5e59;\n    --skel: rgba(0, 0, 0, 0.08);\n    --backdrop: rgba(0, 0, 0, 0.4);\n  }\n  body:not([data-theme=\"dark\"])[data-state=\"UNLOCKED\"] { --accent: #cdb22a; }\n  body:not([data-theme=\"dark\"])[data-online=\"false\"]   { --accent: #7a7974; --accent-ink: #f4f3ef; }\n}\nbody[data-theme=\"light\"] {\n  color-scheme: light;\n  --bg: #f4f3ef;\n  --panel: #ffffff;\n  --panel-2: #f8f7f3;\n  --line: rgba(0, 0, 0, 0.10);\n  --line-strong: rgba(0, 0, 0, 0.28);\n  --text: #1a1a18;\n  --muted: #5f5e59;\n  --skel: rgba(0, 0, 0, 0.08);\n  --backdrop: rgba(0, 0, 0, 0.4);\n}\nbody[data-theme=\"light\"][data-state=\"UNLOCKED\"] { --accent: #cdb22a; }\nbody[data-theme=\"light\"][data-online=\"false\"]   { --accent: #7a7974; --accent-ink: #f4f3ef; }\n\n/* ---------- nền tảng ---------- */\n* { box-sizing: border-box; }\nhtml { height: 100%; }\nbody {\n  margin: 0;\n  height: 100dvh;\n  display: grid;\n  grid-template-columns: auto minmax(0, 1fr);\n  grid-template-rows: auto minmax(0, 1fr);\n  overflow: hidden;\n  background: var(--bg);\n  color: var(--text);\n  font: 15px/1.45 var(--font-ui);\n  -webkit-font-smoothing: antialiased;\n}\nh1, h2, h3, p { margin: 0; }\nsvg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; flex: none; }\nsvg[hidden] { display: none; } /* sprite: UA [hidden] không áp lên phần tử SVG */\n.mono { font-family: var(--font-mono); font-size: 0.93em; letter-spacing: 0.01em; }\nbutton { font: inherit; color: inherit; }\n:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }\n\n/* ---------- dải trạng thái ---------- */\n.status {\n  grid-column: 1 / -1;\n  grid-row: 1;\n  display: flex;\n  align-items: center;\n  gap: 18px;\n  padding: 14px 20px;\n  min-height: 84px;\n  background: var(--accent);\n  color: var(--accent-ink);\n  border-bottom: 3px solid transparent;\n  transition: background-color var(--dur-state) ease, color var(--dur-state) ease;\n}\n.status__icon { width: 40px; height: 40px; stroke-width: 1.6; }\n.status__main { flex: 1 1 0; min-width: 0; }\n.status__name {\n  font-size: clamp(22px, 3vw, 34px);\n  font-weight: 800;\n  letter-spacing: -0.02em;\n  line-height: 1.1;\n  text-transform: uppercase;\n}\n.status__line { margin-top: 4px; font-size: 14px; opacity: 0.88; overflow-wrap: anywhere; }\n.status__device {\n  display: flex; align-items: center; gap: 8px;\n  padding: 8px 12px;\n  border: 1px solid currentColor;\n  border-radius: var(--radius);\n  font-size: 14px;\n  white-space: nowrap;\n}\n.status__device-label { opacity: 0.8; }\n.status__tools { display: flex; gap: 6px; }\n\n/* Nhấn mạnh thêm bằng viền/nét — không chỉ màu */\n[data-state=\"ALARM\"] .status { border-bottom-color: var(--accent-ink); }\n[data-online=\"false\"] .status { border-bottom: 3px dashed var(--accent-ink); }\n[data-state=\"ALARM\"][data-online=\"true\"] .status { animation: breathe 1.2s ease-in-out infinite; }\n\n/* Chấm nhịp tim: đập khi online, đứng im + mờ khi offline */\n.pulse {\n  width: 10px; height: 10px; border-radius: 50%;\n  background: currentColor;\n  opacity: 0.45;\n}\n[data-online=\"true\"] .pulse { opacity: 1; animation: beat 2s ease-in-out infinite; }\n\n.iconbtn {\n  width: var(--tap); height: var(--tap);\n  display: inline-flex; align-items: center; justify-content: center;\n  background: transparent; border: 1px solid currentColor; border-radius: var(--radius);\n  color: inherit; cursor: pointer;\n  transition: transform var(--dur-fast) ease;\n}\n.iconbtn:active { transform: scale(0.97); }\n\n/* ---------- rail trái ---------- */\n.rail {\n  grid-row: 2; grid-column: 1;\n  width: var(--rail-w);\n  overflow-y: auto;\n  overflow-x: hidden;\n  padding: 16px;\n  display: flex;\n  flex-direction: column;\n  gap: 12px;\n  border-right: 1px solid var(--line);\n  background: var(--bg);\n  transition: width var(--dur-ui) ease;\n}\n.block {\n  background: var(--panel);\n  border: 1px solid var(--line);\n  border-radius: var(--radius);\n}\n.block--danger { border: 2px solid var(--line-strong); }\n.block > summary {\n  list-style: none;\n  display: flex; align-items: center; gap: 10px;\n  min-height: var(--tap);\n  padding: 8px 12px;\n  cursor: pointer;\n  font-weight: 700;\n  user-select: none;\n}\n.block > summary::-webkit-details-marker { display: none; }\n.block > summary::after {\n  content: \"\"; margin-left: auto;\n  width: 8px; height: 8px;\n  border-right: 2px solid var(--muted); border-bottom: 2px solid var(--muted);\n  transform: rotate(45deg);\n  transition: transform var(--dur-ui) ease;\n}\n.block[open] > summary::after { transform: rotate(225deg); }\n.block--danger > summary { text-transform: uppercase; letter-spacing: 0.04em; font-size: 13px; }\n.block__body { display: flex; flex-direction: column; gap: 10px; padding: 4px 12px 12px; }\n.block__body form { display: flex; flex-direction: column; gap: 10px; }\n.block__body form + form { padding-top: 10px; border-top: 1px solid var(--line); }\n.hint { color: var(--muted); font-size: 13px; }\n.hint--strong { color: var(--text); font-weight: 600; font-size: 14px; }\n\n.field { display: flex; flex-direction: column; gap: 4px; }\n.field__label { font-size: 13px; color: var(--muted); }\ninput {\n  min-height: var(--tap);\n  width: 100%;\n  padding: 0 12px;\n  background: var(--bg);\n  color: var(--text);\n  border: 1px solid var(--line-strong);\n  border-radius: var(--radius);\n  font: inherit;\n}\ninput.mono { font-family: var(--font-mono); }\ninput::placeholder { color: var(--muted); opacity: 0.7; }\ninput:user-invalid { border-style: dashed; }\n\n/* ---------- nút ---------- */\n.btn {\n  position: relative;\n  min-height: var(--tap);\n  min-width: var(--tap);\n  display: inline-flex; align-items: center; justify-content: center; gap: 8px;\n  padding: 0 14px;\n  background: var(--panel-2);\n  color: var(--text);\n  border: 1px solid var(--line-strong);\n  border-radius: var(--radius);\n  font-weight: 600;\n  cursor: pointer;\n  text-align: left;\n  transition: transform var(--dur-fast) ease;\n}\n.btn:active { transform: scale(0.97); }\n.btn:disabled { opacity: 0.5; cursor: not-allowed; }\n/* Nguy hiểm = đảo màu (nặng nhất trên màn hình) + icon cảnh báo, không dựa vào màu */\n.btn--danger { background: var(--text); color: var(--bg); border-color: var(--text); font-weight: 800; }\n.btn--outline { background: transparent; }\n.btn--ghost { background: transparent; border-color: transparent; color: var(--muted); }\n.btn__label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }\n\n/* Đang chờ ACK: ẩn nhãn, hiện vòng xoay (chỉ transform) */\n.btn[data-busy] { pointer-events: none; }\n.btn[data-busy] > svg, .btn[data-busy] > .btn__label { visibility: hidden; }\n.btn[data-busy]::after {\n  content: \"\"; position: absolute; left: 50%; top: 50%;\n  width: 18px; height: 18px; margin: -9px 0 0 -9px;\n  border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%;\n  animation: spin 0.8s linear infinite;\n}\n.btn[data-done] { animation: flash 400ms ease-out; }\n\n/* ---------- nhật ký ---------- */\n.log {\n  grid-row: 2; grid-column: 2;\n  min-width: 0;\n  overflow-y: auto;\n  padding: 16px 20px 24px;\n  display: flex; flex-direction: column;\n}\n.log__head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 10px; }\n.log__head h2 { font-size: 15px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; }\n.log__count { color: var(--muted); font-size: 13px; }\n.log__empty { color: var(--muted); padding: 32px 0; text-align: center; }\n.log__more { align-self: center; margin-top: 12px; }\n\n.timeline { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }\n.row {\n  position: relative;\n  display: grid;\n  grid-template-columns: 24px auto minmax(0, 1fr) var(--tap);\n  grid-template-rows: auto auto;\n  align-items: center;\n  column-gap: 12px;\n  padding: 6px 4px 6px 12px;\n  background: var(--panel);\n  border: 1px solid var(--line);\n  border-left: 3px solid var(--line-strong);\n  border-radius: var(--radius);\n  min-height: var(--tap);\n  overflow: hidden;\n}\n.row__icon { width: 20px; height: 20px; }\n.row__time { color: var(--muted); font-size: 13px; white-space: nowrap; }\n.row__text { overflow-wrap: anywhere; }\n.row__text .mono { padding: 0 4px; background: var(--panel-2); border-radius: 3px; }\n.row__toggle {\n  width: var(--tap); height: var(--tap);\n  display: inline-flex; align-items: center; justify-content: center;\n  background: transparent; border: 0; border-radius: var(--radius);\n  color: var(--muted); cursor: pointer;\n  transition: transform var(--dur-fast) ease;\n}\n.row__toggle:active { transform: scale(0.97); }\n.row__toggle[aria-expanded=\"true\"] { color: var(--text); background: var(--panel-2); }\n.row__json {\n  grid-column: 1 / -1;\n  margin: 6px 0 2px;\n  padding: 8px 10px;\n  background: var(--bg);\n  border: 1px solid var(--line);\n  border-radius: var(--radius);\n  font-size: 12px;\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n  color: var(--muted);\n}\n\n/* Loại sự kiện: vạch trái + kiểu chữ + icon. Vạch màu chỉ là lớp phụ */\n.row[data-kind=\"alarm\"] { border-left-color: var(--accent); border-left-width: 5px; font-weight: 600; }\n.row[data-kind=\"alarm\"] .row__icon { width: 22px; height: 22px; stroke-width: 2.2; }\n.row[data-kind=\"denied\"] { border-left-style: dashed; }\n.row[data-kind=\"ack\"], .row[data-kind=\"info\"] { color: var(--muted); }\n.row[data-kind=\"availability\"] { border-left-style: dotted; }\n.row[data-kind=\"granted\"] { border-left-color: var(--text); }\n\n/* Dòng mới: trượt xuống + hiện dần 200ms; nền sáng nhẹ rồi tắt 1.5s */\n.row--new { animation: rowIn var(--dur-ui) ease-out; }\n.row--new::before {\n  content: \"\"; position: absolute; inset: 0; pointer-events: none;\n  background: var(--text);\n  opacity: 0;\n  animation: rowGlow 1.5s ease-out;\n}\n\n/* Khung xương lúc tải đầu — tĩnh, không nhấp nháy */\n.row--skel { grid-template-columns: 24px 70px 1fr; min-height: var(--tap); }\n.row--skel span { display: block; height: 12px; border-radius: 3px; background: var(--skel); }\n.row--skel span:first-child { width: 20px; height: 20px; border-radius: 50%; }\n\n.toast { color: var(--muted); font-size: 13px; padding: 4px 2px; overflow-wrap: anywhere; min-height: 22px; }\n\n/* ---------- hộp xác nhận ---------- */\n.dialog {\n  border: 2px solid var(--line-strong);\n  border-radius: 10px;\n  background: var(--panel);\n  color: var(--text);\n  padding: 22px;\n  width: min(440px, calc(100% - 32px));\n  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.45);\n}\n.dialog::backdrop { background: var(--backdrop); }\n.dialog[open] { animation: pop 150ms ease-out; }\n.dialog__icon { width: 36px; height: 36px; margin-bottom: 8px; }\n.dialog h3 { font-size: 20px; margin-bottom: 8px; }\n.dialog p { color: var(--muted); margin-bottom: 18px; }\n.dialog__actions { display: flex; gap: 10px; justify-content: flex-end; flex-wrap: wrap; }\n\n/* ---------- rail thu gọn (chỉ desktop) ---------- */\nbody[data-rail=\"collapsed\"] .rail { width: var(--rail-w-collapsed); padding: 12px 8px; }\nbody[data-rail=\"collapsed\"] .block > summary { padding: 8px 0; justify-content: center; }\nbody[data-rail=\"collapsed\"] .block > summary::after,\nbody[data-rail=\"collapsed\"] .block__title,\nbody[data-rail=\"collapsed\"] .btn__label,\nbody[data-rail=\"collapsed\"] .hint,\nbody[data-rail=\"collapsed\"] .field,\nbody[data-rail=\"collapsed\"] .block__body form,\nbody[data-rail=\"collapsed\"] .toast { display: none; }\nbody[data-rail=\"collapsed\"] .block__body { padding: 0 4px 8px; align-items: center; }\nbody[data-rail=\"collapsed\"] .btn { padding: 0; width: var(--tap); }\n\n/* ---------- responsive ---------- */\n@media (max-width: 1023px) {\n  body { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto minmax(0, 1fr); }\n  .rail { grid-row: 2; grid-column: 1; }\n  .log { grid-row: 3; grid-column: 1; }\n  .iconbtn--rail { display: none; }\n  .rail, body[data-rail=\"collapsed\"] .rail {\n    width: auto; padding: 12px 16px;\n    flex-direction: row; flex-wrap: wrap; align-items: flex-start;\n    border-right: 0; border-bottom: 1px solid var(--line);\n    max-height: 48dvh;\n  }\n  .block { flex: 1 1 240px; }\n  .toast { flex-basis: 100%; }\n  /* Khôi phục các phần bị ẩn khi ai đó thu gọn trước rồi thu nhỏ cửa sổ */\n  body[data-rail=\"collapsed\"] .block > summary::after { display: block; }\n  body[data-rail=\"collapsed\"] .block__title,\n  body[data-rail=\"collapsed\"] .btn__label { display: inline; }\n  body[data-rail=\"collapsed\"] .hint,\n  body[data-rail=\"collapsed\"] .toast { display: block; }\n  body[data-rail=\"collapsed\"] .field,\n  body[data-rail=\"collapsed\"] .block__body form { display: flex; }\n  body[data-rail=\"collapsed\"] .block > summary { padding: 8px 12px; justify-content: flex-start; }\n  body[data-rail=\"collapsed\"] .block__body { padding: 4px 12px 12px; align-items: stretch; }\n  body[data-rail=\"collapsed\"] .btn { padding: 0 14px; width: auto; }\n}\n\n@media (max-width: 639px) {\n  body { display: block; height: auto; min-height: 100dvh; overflow: auto; }\n  .status { position: sticky; top: 0; z-index: 2; gap: 12px; padding: 10px 14px; min-height: 68px; flex-wrap: wrap; }\n  .status__icon { width: 30px; height: 30px; }\n  .status__main { flex-basis: 200px; }\n  .status__device { order: 3; flex: 1 1 auto; padding: 6px 10px; font-size: 13px; }\n  .status__tools { order: 4; }\n  .rail, body[data-rail=\"collapsed\"] .rail { flex-direction: column; align-items: stretch; max-height: none; padding: 12px; }\n  .block { flex: none; }\n  .log { padding: 12px 12px 24px; overflow: visible; }\n  .row { grid-template-columns: 22px minmax(0, 1fr) var(--tap); grid-template-rows: auto auto auto; }\n  .row__time { grid-column: 2; grid-row: 1; font-size: 12px; }\n  .row__text { grid-column: 2; grid-row: 2; }\n  .row__toggle { grid-column: 3; grid-row: 1 / span 2; }\n  .row__json { grid-row: 3; }\n}\n\n/* ---------- keyframes (chỉ transform / opacity; background-color cho dải là ngoại lệ) ---------- */\n@keyframes breathe { 0%, 100% { opacity: 1; } 50% { opacity: 0.85; } }\n@keyframes beat { 0%, 100% { transform: scale(1); opacity: 1; } 15% { transform: scale(1.35); opacity: 0.75; } 30% { transform: scale(1); opacity: 1; } }\n@keyframes rowIn { from { opacity: 0; transform: translateY(-8px); } to { opacity: 1; transform: none; } }\n@keyframes rowGlow { from { opacity: 0.22; } to { opacity: 0; } }\n@keyframes spin { to { transform: rotate(360deg); } }\n@keyframes flash { 0% { opacity: 1; } 30% { opacity: 0.35; } 100% { opacity: 1; } }\n@keyframes pop { from { opacity: 0; transform: scale(0.96); } to { opacity: 1; transform: none; } }\n\n@media (prefers-reduced-motion: reduce) {\n  * { animation: none !important; transition: none !important; }\n}\n</style>\n</head>\n<body data-state=\"UNKNOWN\" data-online=\"false\">\n<svg hidden aria-hidden=\"true\" xmlns=\"http://www.w3.org/2000/svg\">\n  <symbol id=\"i-lock\" viewBox=\"0 0 24 24\"><rect x=\"4\" y=\"10\" width=\"16\" height=\"11\" rx=\"2\"/><path d=\"M8 10V7a4 4 0 0 1 8 0v3\"/><circle cx=\"12\" cy=\"15.5\" r=\"1.3\" fill=\"currentColor\" stroke=\"none\"/></symbol>\n  <symbol id=\"i-unlock\" viewBox=\"0 0 24 24\"><rect x=\"4\" y=\"10\" width=\"16\" height=\"11\" rx=\"2\"/><path d=\"M8 10V7a4 4 0 0 1 7.6-1.8\"/><circle cx=\"12\" cy=\"15.5\" r=\"1.3\" fill=\"currentColor\" stroke=\"none\"/></symbol>\n  <symbol id=\"i-alarm\" viewBox=\"0 0 24 24\"><path d=\"M12 3 2.5 20h19L12 3z\"/><path d=\"M12 9v5\"/><circle cx=\"12\" cy=\"17\" r=\"1.1\" fill=\"currentColor\" stroke=\"none\"/></symbol>\n  <symbol id=\"i-lockout\" viewBox=\"0 0 24 24\"><circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"M12 7v5l3 2\"/></symbol>\n  <symbol id=\"i-offline\" viewBox=\"0 0 24 24\"><path d=\"M3 3l18 18\"/><path d=\"M5 10a11 11 0 0 1 3.5-2.4M12 6a11 11 0 0 1 7 3M8.5 13.5a6 6 0 0 1 2-1.3M15.5 13.5a6 6 0 0 0-1.5-1\"/><circle cx=\"12\" cy=\"18\" r=\"1.2\" fill=\"currentColor\" stroke=\"none\"/></symbol>\n  <symbol id=\"i-door\" viewBox=\"0 0 24 24\"><path d=\"M5 21V4a1 1 0 0 1 1-1h9v18\"/><path d=\"M15 3l4 2v16l-4 0\"/><circle cx=\"12\" cy=\"12.5\" r=\"1\" fill=\"currentColor\" stroke=\"none\"/></symbol>\n  <symbol id=\"i-card\" viewBox=\"0 0 24 24\"><rect x=\"3\" y=\"5\" width=\"18\" height=\"14\" rx=\"2\"/><path d=\"M7 15h5M7 11h2.5\"/><path d=\"M16 9.5a3 3 0 0 1 0 5M18 8a5 5 0 0 1 0 8\"/></symbol>\n  <symbol id=\"i-admin\" viewBox=\"0 0 24 24\"><circle cx=\"12\" cy=\"8\" r=\"3.5\"/><path d=\"M5 20a7 7 0 0 1 14 0\"/><path d=\"M16 4l1.5 1.5L20 3\"/></symbol>\n  <symbol id=\"i-ack\" viewBox=\"0 0 24 24\"><path d=\"M4 12l5 5L20 6\"/></symbol>\n  <symbol id=\"i-reject\" viewBox=\"0 0 24 24\"><path d=\"M6 6l12 12M18 6L6 18\"/></symbol>\n  <symbol id=\"i-boot\" viewBox=\"0 0 24 24\"><path d=\"M12 3v7\"/><path d=\"M6.6 7.4a7.5 7.5 0 1 0 10.8 0\"/></symbol>\n  <symbol id=\"i-menu\" viewBox=\"0 0 24 24\"><path d=\"M4 7h16M4 12h16M4 17h16\"/></symbol>\n  <symbol id=\"i-sun\" viewBox=\"0 0 24 24\"><circle cx=\"12\" cy=\"12\" r=\"4\"/><path d=\"M12 2v2.5M12 19.5V22M2 12h2.5M19.5 12H22M4.9 4.9l1.8 1.8M17.3 17.3l1.8 1.8M4.9 19.1l1.8-1.8M17.3 6.7l1.8-1.8\"/></symbol>\n  <symbol id=\"i-moon\" viewBox=\"0 0 24 24\"><path d=\"M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z\"/></symbol>\n  <symbol id=\"i-check\" viewBox=\"0 0 24 24\"><path d=\"M5 12.5l4.5 4.5L19 7.5\"/></symbol>\n  <symbol id=\"i-refresh\" viewBox=\"0 0 24 24\"><path d=\"M20 12a8 8 0 1 1-2.3-5.7\"/><path d=\"M20 3v6h-6\"/></symbol>\n  <symbol id=\"i-bell-off\" viewBox=\"0 0 24 24\"><path d=\"M6 17V11a6 6 0 0 1 9.5-4.9M18 11v6\"/><path d=\"M4 17h16M10 21h4\"/><path d=\"M3 3l18 18\"/></symbol>\n  <symbol id=\"i-counter\" viewBox=\"0 0 24 24\"><rect x=\"3\" y=\"4\" width=\"18\" height=\"16\" rx=\"2\"/><path d=\"M7 12h10M7 8.5h4M7 15.5h6\"/></symbol>\n  <symbol id=\"i-json\" viewBox=\"0 0 24 24\"><path d=\"M8 4c-2 0-3 1-3 3v3c0 1-1 2-2 2 1 0 2 1 2 2v3c0 2 1 3 3 3M16 4c2 0 3 1 3 3v3c0 1 1 2 2 2-1 0-2 1-2 2v3c0 2-1 3-3 3\"/></symbol>\n</svg>\n\n<header id=\"status\" class=\"status\" aria-live=\"polite\">\n  <svg class=\"status__icon\" aria-hidden=\"true\"><use id=\"statusIcon\" href=\"#i-offline\"/></svg>\n  <div class=\"status__main\">\n    <h1 id=\"statusName\" class=\"status__name\">Đang tải…</h1>\n    <p id=\"statusLine\" class=\"status__line\">Chờ dữ liệu từ Node-RED</p>\n  </div>\n  <div class=\"status__device\">\n    <span id=\"pulse\" class=\"pulse\" aria-hidden=\"true\"></span>\n    <span class=\"status__device-label\">Thiết bị</span>\n    <span id=\"deviceName\" class=\"mono\">—</span>\n  </div>\n  <div class=\"status__tools\">\n    <button id=\"themeBtn\" class=\"iconbtn\" type=\"button\" aria-label=\"Đổi giao diện sáng / tối\" title=\"Giao diện sáng / tối\">\n      <svg aria-hidden=\"true\"><use id=\"themeIcon\" href=\"#i-sun\"/></svg>\n    </button>\n    <button id=\"railBtn\" class=\"iconbtn iconbtn--rail\" type=\"button\" aria-label=\"Thu gọn bảng điều khiển\" aria-expanded=\"true\" title=\"Thu gọn / mở rộng\">\n      <svg aria-hidden=\"true\"><use href=\"#i-menu\"/></svg>\n    </button>\n  </div>\n</header>\n\n<aside id=\"rail\" class=\"rail\" aria-label=\"Điều khiển\">\n  <details class=\"block block--danger\" open>\n    <summary><svg aria-hidden=\"true\"><use href=\"#i-alarm\"/></svg><span class=\"block__title\">Hành động nguy hiểm</span></summary>\n    <div class=\"block__body\">\n      <p class=\"hint\">Mở khóa bỏ qua thẻ và PIN. Cần xác nhận trước khi gửi.</p>\n      <button id=\"unlockBtn\" class=\"btn btn--danger\" type=\"button\" data-cmd=\"unlock\" title=\"Mở khóa khẩn cấp\">\n        <svg aria-hidden=\"true\"><use href=\"#i-unlock\"/></svg><span class=\"btn__label\">Mở khóa khẩn cấp</span>\n      </button>\n    </div>\n  </details>\n\n  <details class=\"block\" open>\n    <summary><svg aria-hidden=\"true\"><use href=\"#i-refresh\"/></svg><span class=\"block__title\">Thao tác</span></summary>\n    <div class=\"block__body\">\n      <button class=\"btn\" type=\"button\" data-cmd=\"status\" title=\"Lấy trạng thái\"><svg aria-hidden=\"true\"><use href=\"#i-refresh\"/></svg><span class=\"btn__label\">Lấy trạng thái</span></button>\n      <button class=\"btn\" type=\"button\" data-cmd=\"clear_alarm\" title=\"Xóa báo động\"><svg aria-hidden=\"true\"><use href=\"#i-bell-off\"/></svg><span class=\"btn__label\">Xóa báo động</span></button>\n      <button class=\"btn\" type=\"button\" data-cmd=\"reset_failures\" title=\"Xóa bộ đếm sai\"><svg aria-hidden=\"true\"><use href=\"#i-counter\"/></svg><span class=\"btn__label\">Xóa bộ đếm sai</span></button>\n    </div>\n  </details>\n\n  <details class=\"block\" open>\n    <summary><svg aria-hidden=\"true\"><use href=\"#i-card\"/></svg><span class=\"block__title\">Quản trị thẻ</span></summary>\n    <div class=\"block__body\">\n      <p id=\"userCount\" class=\"hint hint--strong\">— thẻ đã đăng ký</p>\n      <form id=\"enrollForm\" novalidate>\n        <label class=\"field\"><span class=\"field__label\">UID thẻ (hex, 8–20 ký tự)</span>\n          <input id=\"enrollUid\" class=\"mono\" name=\"uid\" autocomplete=\"off\" spellcheck=\"false\" maxlength=\"20\" placeholder=\"CAFE1234\" required pattern=\"[0-9A-Fa-f]{8,20}\"></label>\n        <label class=\"field\"><span class=\"field__label\">PIN (4–8 chữ số)</span>\n          <input id=\"enrollPin\" class=\"mono\" name=\"pin\" type=\"password\" inputmode=\"numeric\" autocomplete=\"off\" maxlength=\"8\" placeholder=\"••••\" required pattern=\"[0-9]{4,8}\"></label>\n        <button id=\"enrollBtn\" class=\"btn\" type=\"submit\"><svg aria-hidden=\"true\"><use href=\"#i-admin\"/></svg><span class=\"btn__label\">Thêm / cập nhật thẻ</span></button>\n      </form>\n      <form id=\"revokeForm\" novalidate>\n        <label class=\"field\"><span class=\"field__label\">UID cần thu hồi</span>\n          <input id=\"revokeUid\" class=\"mono\" name=\"uid\" autocomplete=\"off\" spellcheck=\"false\" maxlength=\"20\" placeholder=\"CAFE1234\" required pattern=\"[0-9A-Fa-f]{8,20}\"></label>\n        <button id=\"revokeBtn\" class=\"btn btn--outline\" type=\"submit\"><svg aria-hidden=\"true\"><use href=\"#i-reject\"/></svg><span class=\"btn__label\">Thu hồi thẻ</span></button>\n      </form>\n    </div>\n  </details>\n\n  <p id=\"toast\" class=\"toast\" role=\"status\" aria-live=\"polite\">Lệnh được xác nhận qua ACK từ thiết bị.</p>\n</aside>\n\n<main id=\"log\" class=\"log\" aria-label=\"Nhật ký truy cập\">\n  <div class=\"log__head\">\n    <h2>Nhật ký truy cập</h2>\n    <span id=\"logCount\" class=\"log__count mono\" aria-live=\"off\"></span>\n  </div>\n  <ol id=\"timeline\" class=\"timeline\" aria-busy=\"true\">\n    <li class=\"row row--skel\" aria-hidden=\"true\"><span></span><span></span><span></span></li>\n    <li class=\"row row--skel\" aria-hidden=\"true\"><span></span><span></span><span></span></li>\n    <li class=\"row row--skel\" aria-hidden=\"true\"><span></span><span></span><span></span></li>\n    <li class=\"row row--skel\" aria-hidden=\"true\"><span></span><span></span><span></span></li>\n    <li class=\"row row--skel\" aria-hidden=\"true\"><span></span><span></span><span></span></li>\n    <li class=\"row row--skel\" aria-hidden=\"true\"><span></span><span></span><span></span></li>\n  </ol>\n  <p id=\"logEmpty\" class=\"log__empty\" hidden>Chưa nhận sự kiện nào từ MQTT.</p>\n  <button id=\"moreBtn\" class=\"btn btn--ghost log__more\" type=\"button\" hidden>Xem thêm 50 dòng</button>\n</main>\n\n<dialog id=\"confirmDlg\" class=\"dialog\" aria-labelledby=\"confirmTitle\">\n  <form method=\"dialog\">\n    <svg class=\"dialog__icon\" aria-hidden=\"true\"><use href=\"#i-alarm\"/></svg>\n    <h3 id=\"confirmTitle\">Mở khóa khẩn cấp?</h3>\n    <p>Relay sẽ được cấp điện ngay lập tức, bỏ qua thẻ và PIN. Nếu đang báo động, lệnh này cố ý ghi đè báo động kể cả khi cửa còn mở và được ghi nhận bằng event <code>alarm_cleared_remote</code>. Lệnh được ký HMAC và ghi vào nhật ký với mốc thời gian.</p>\n    <div class=\"dialog__actions\">\n      <button class=\"btn btn--ghost\" value=\"cancel\" type=\"submit\">Hủy</button>\n      <button id=\"confirmUnlock\" class=\"btn btn--danger\" value=\"confirm\" type=\"submit\"><svg aria-hidden=\"true\"><use href=\"#i-unlock\"/></svg><span class=\"btn__label\">Mở khóa ngay</span></button>\n    </div>\n  </form>\n</dialog>\n\n<template id=\"rowTpl\">\n  <li class=\"row\" data-kind=\"\">\n    <svg class=\"row__icon\" aria-hidden=\"true\"><use href=\"#i-boot\"/></svg>\n    <time class=\"row__time mono\"></time>\n    <span class=\"row__text\"></span>\n    <button class=\"row__toggle\" type=\"button\" aria-expanded=\"false\" aria-label=\"Xem dữ liệu gốc\"><svg aria-hidden=\"true\"><use href=\"#i-json\"/></svg></button>\n    <pre class=\"row__json mono\" hidden></pre>\n  </li>\n</template>\n\n<script>/* RFID Smart Lock dashboard — app.js\n   Được generate-flow.js ghép vào thẻ script của index.html. Không dùng thư viện ngoài.\n   API giữ nguyên: GET /rfidlock/api/state, POST /rfidlock/api/command. */\n'use strict';\n\nconst $ = id => document.getElementById(id);\nconst body = document.body;\nconst POLL_MS = 1500;\nconst MAX_EVENTS = 200;\nconst PAGE = 50;\nconst ACK_TIMEOUT_MS = 8000;\n\n/* ---------- an toàn: mọi dữ liệu từ MQTT đi qua đây trước khi vào innerHTML ---------- */\nfunction esc(value) {\n  return String(value ?? '').replace(/[&<>'\"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;',\"'\":'&#39;','\"':'&quot;'}[c]));\n}\n\nconst storage = {\n  get(key) { try { return localStorage.getItem(key); } catch (e) { return null; } },\n  set(key, value) { try { localStorage.setItem(key, value); } catch (e) { /* private mode */ } }\n};\n\n/* ---------- từ điển tiếng Việt ---------- */\nconst STATE_TEXT = {\n  LOCKED:   { name: 'Đã khóa',   icon: 'i-lock' },\n  UNLOCKED: { name: 'Đang mở',   icon: 'i-unlock' },\n  LOCKOUT:  { name: 'Khóa tạm',  icon: 'i-lockout' },\n  ALARM:    { name: 'Báo động',  icon: 'i-alarm' },\n  UNKNOWN:  { name: 'Chưa có dữ liệu', icon: 'i-offline' }\n};\nconst CMD_VI = {\n  unlock: 'mở khóa khẩn cấp', clear_alarm: 'xóa báo động', status: 'lấy trạng thái',\n  reset_failures: 'xóa bộ đếm sai', enroll: 'thêm thẻ', revoke: 'thu hồi thẻ'\n};\nconst REASON_VI = {\n  relay_energized: 'relay đã cấp điện', alarm_cleared: 'đã xóa báo động', not_in_alarm: 'không ở trạng thái báo động',\n  close_door_first: 'cần đóng cửa trước', state_published: 'đã gửi trạng thái', failure_counter_reset: 'đã xóa bộ đếm',\n  enrolled: 'đã thêm thẻ', updated: 'đã cập nhật thẻ', revoked: 'đã thu hồi thẻ', user_store_full: 'bộ nhớ thẻ đầy',\n  uid_not_found: 'không tìm thấy UID', invalid_uid_or_pin: 'UID hoặc PIN không hợp lệ', invalid_uid: 'UID không hợp lệ',\n  invalid_length: 'lệnh quá dài', invalid_json: 'JSON lỗi', invalid_request_id: 'request_id không hợp lệ',\n  authentication_failed: 'chữ ký HMAC sai', unknown_command: 'lệnh không hỗ trợ', replayed_or_old_nonce: 'nonce cũ / phát lại',\n  unknown_device: 'thiết bị chưa xuất hiện', unsupported_command: 'lệnh không hỗ trợ',\n  server_misconfigured_missing_RFIDLOCK_CMD_TOKEN: 'Node-RED thiếu RFIDLOCK_CMD_TOKEN'\n};\nconst LOCK_REASON_VI = {\n  locked: 'khóa lại', unlock_timeout: 'hết thời gian mở, khóa lại', door_closed_after_access: 'cửa đã đóng sau khi vào, khóa lại',\n  lockout_expired: 'hết thời gian khóa tạm, khóa lại', alarm_cleared_remote: 'xóa báo động từ xa, khóa lại',\n  lockout_reset_remote: 'xóa khóa tạm từ xa, khóa lại'\n};\nconst ALARM_VI = {\n  forced_open: 'BÁO ĐỘNG: cửa bị mở khi chưa được cấp quyền',\n  door_held: 'BÁO ĐỘNG: cửa mở quá lâu sau khi vào',\n  authentication_lockout: 'Khóa tạm sau nhiều lần xác thực sai',\n  boot_door_open: 'BÁO ĐỘNG: cửa đang mở lúc khởi động'\n};\n\nconst uidTag = uid => uid ? ` <span class=\"mono\">${esc(uid)}</span>` : '';\n\n/* describe(): kind/result -> { icon, kind (cho vạch trái), html (đã escape) } */\nfunction describe(item) {\n  const data = item.data;\n  const kind = item.kind;\n  if (kind === 'availability') {\n    const value = String(data);\n    if (value === 'online') return { icon: 'i-boot', kind: 'availability', html: 'Thiết bị đã kết nối (online)' };\n    if (value === 'stale_timeout') return { icon: 'i-offline', kind: 'availability', html: 'Mất heartbeat quá 35 giây — coi như offline' };\n    return { icon: 'i-offline', kind: 'availability', html: 'Thiết bị mất kết nối (LWT offline)' };\n  }\n  const d = (data && typeof data === 'object') ? data : {};\n  if (kind === 'alarm') {\n    const text = ALARM_VI[d.alarm] || `Cảnh báo: ${esc(d.alarm || 'không rõ')}`;\n    const detail = d.detail ? ` <span class=\"mono\">${esc(d.detail)}</span>` : '';\n    return { icon: d.alarm === 'authentication_lockout' ? 'i-lockout' : 'i-alarm', kind: 'alarm', html: text + detail };\n  }\n  if (kind === 'ack') {\n    const ok = d.status === 'accepted';\n    const reason = REASON_VI[d.reason] || esc(d.reason || '');\n    return { icon: ok ? 'i-ack' : 'i-reject', kind: 'ack',\n      html: `${ok ? 'Thiết bị chấp nhận' : 'Thiết bị từ chối'} lệnh ${esc(CMD_VI[d.command] || d.command || '?')}${reason ? ' — ' + reason : ''}` };\n  }\n  if (kind === 'event') {\n    const ev = d.event, r = d.result, uid = d.uid;\n    if (ev === 'access') {\n      switch (r) {\n        case 'granted': return { icon: 'i-card', kind: 'granted', html: 'Mở cửa: thẻ' + uidTag(uid) + ' xác thực đúng' };\n        case 'remote_unlock': return { icon: 'i-unlock', kind: 'granted', html: 'Mở khóa từ xa qua Node-RED' };\n        case 'wrong_pin': return { icon: 'i-reject', kind: 'denied', html: 'Sai PIN với thẻ' + uidTag(uid) };\n        case 'unknown_card': return { icon: 'i-reject', kind: 'denied', html: 'Thẻ lạ' + uidTag(uid) + ' bị từ chối' };\n        case 'pin_timeout': return { icon: 'i-lockout', kind: 'denied', html: 'Hết giờ nhập PIN cho thẻ' + uidTag(uid) };\n        case 'close_door_first': return { icon: 'i-door', kind: 'denied', html: 'Từ chối mở: cần đóng cửa trước' };\n        default: return { icon: 'i-card', kind: 'denied', html: 'Truy cập: ' + esc(r) + uidTag(uid) };\n      }\n    }\n    if (ev === 'door') return { icon: 'i-door', kind: 'event', html: r === 'opened' ? 'Cửa mở' : r === 'closed' ? 'Cửa đóng' : 'Cửa: ' + esc(r) };\n    if (ev === 'lock') return { icon: 'i-lock', kind: 'event', html: 'Khóa: ' + (LOCK_REASON_VI[r] || esc(r)) };\n    if (ev === 'boot') return { icon: 'i-boot', kind: 'event', html: 'Thiết bị khởi động, sẵn sàng' };\n    if (ev === 'alarm_cleared_local') return { icon: 'i-bell-off', kind: 'event', html: 'Xóa báo động tại chỗ bằng thẻ' + uidTag(uid) };\n    if (ev === 'alarm_cleared_remote') return { icon: 'i-bell-off', kind: 'alarm', html: 'Mở khóa khẩn cấp từ xa ghi đè báo động' + (r === 'override_door_open' ? ' (cửa đang mở)' : '') };\n    if (ev === 'admin') {\n      const src = d.source === 'node_red' ? ' (từ dashboard)' : d.source === 'keypad' ? ' (tại bàn phím)' : '';\n      switch (r) {\n        case 'enrolled': return { icon: 'i-admin', kind: 'event', html: 'Đã thêm thẻ' + uidTag(uid) + src };\n        case 'updated': return { icon: 'i-admin', kind: 'event', html: 'Đã cập nhật thẻ' + uidTag(uid) + src };\n        case 'revoked': return { icon: 'i-admin', kind: 'event', html: 'Đã thu hồi thẻ' + uidTag(uid) + src };\n        case 'store_full': return { icon: 'i-reject', kind: 'denied', html: 'Không thêm được thẻ: bộ nhớ đầy' };\n        case 'uid_not_found': return { icon: 'i-reject', kind: 'denied', html: 'Không thu hồi được: UID không tồn tại' };\n        case 'wrong_admin_pin': return { icon: 'i-reject', kind: 'denied', html: 'Sai PIN quản trị tại bàn phím' };\n        case 'input_timeout': return { icon: 'i-lockout', kind: 'event', html: 'Hết giờ nhập ở bàn phím' };\n        case 'session_timeout': return { icon: 'i-lockout', kind: 'event', html: 'Hết phiên quản trị tại bàn phím' };\n        default: return { icon: 'i-admin', kind: 'event', html: 'Quản trị: ' + esc(r) + uidTag(uid) };\n      }\n    }\n    return { icon: 'i-boot', kind: 'event', html: 'Sự kiện ' + esc(ev) + (r ? ': ' + esc(r) : '') };\n  }\n  return { icon: 'i-boot', kind: 'event', html: esc(kind) };\n}\n\n/* ---------- thời gian: vi-VN, 24 giờ ---------- */\nconst fmtTime = new Intl.DateTimeFormat('vi-VN', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });\nconst fmtDate = new Intl.DateTimeFormat('vi-VN', { day: '2-digit', month: '2-digit' });\nconst fmtFull = new Intl.DateTimeFormat('vi-VN', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });\n\nfunction absolute(ms) {\n  const date = new Date(ms);\n  const sameDay = date.toDateString() === new Date().toDateString();\n  return sameDay ? fmtTime.format(date) : fmtDate.format(date) + ' ' + fmtTime.format(date);\n}\nfunction relative(ms) {\n  const s = Math.max(0, Math.round((Date.now() - ms) / 1000));\n  if (s < 5) return 'vừa xong';\n  if (s < 60) return s + ' giây trước';\n  if (s < 3600) return Math.floor(s / 60) + ' phút trước';\n  if (s < 86400) return Math.floor(s / 3600) + ' giờ trước';\n  return absolute(ms);\n}\n\n/* ---------- giao diện: theme + rail ---------- */\nconst lightQuery = matchMedia('(prefers-color-scheme: light)');\nconst effectiveTheme = () => body.dataset.theme || (lightQuery.matches ? 'light' : 'dark');\nfunction applyThemeButton() {\n  const next = effectiveTheme() === 'light' ? 'dark' : 'light';\n  $('themeIcon').setAttribute('href', next === 'light' ? '#i-sun' : '#i-moon');\n  $('themeBtn').setAttribute('aria-label', next === 'light' ? 'Chuyển sang giao diện sáng' : 'Chuyển sang giao diện tối');\n}\nconst savedTheme = storage.get('rfidlock.theme');\nif (savedTheme === 'light' || savedTheme === 'dark') body.dataset.theme = savedTheme;\napplyThemeButton();\nlightQuery.addEventListener('change', applyThemeButton);\n$('themeBtn').addEventListener('click', () => {\n  body.dataset.theme = effectiveTheme() === 'light' ? 'dark' : 'light';\n  storage.set('rfidlock.theme', body.dataset.theme);\n  applyThemeButton();\n});\n\nfunction applyRail(collapsed) {\n  if (collapsed) body.dataset.rail = 'collapsed'; else delete body.dataset.rail;\n  $('railBtn').setAttribute('aria-expanded', String(!collapsed));\n  $('railBtn').setAttribute('aria-label', collapsed ? 'Mở rộng bảng điều khiển' : 'Thu gọn bảng điều khiển');\n}\napplyRail(storage.get('rfidlock.rail') === 'collapsed');\n$('railBtn').addEventListener('click', () => {\n  const collapsed = body.dataset.rail !== 'collapsed';\n  applyRail(collapsed);\n  storage.set('rfidlock.rail', collapsed ? 'collapsed' : '');\n});\n\n// Điện thoại: hai khối thường gập lại, hành động nguy hiểm vẫn hiện.\nif (matchMedia('(max-width: 639px)').matches) {\n  document.querySelectorAll('.block:not(.block--danger)').forEach(block => { block.open = false; });\n}\n\n/* ---------- dải trạng thái ---------- */\nlet deviceId = '';\nlet pinnedId = '';   // RFIDLOCK_DEVICE_ID phía Node-RED; rỗng = theo thiết bị thấy gần nhất\nfunction setStatus(name, icon, line) {\n  $('statusName').textContent = name;\n  $('statusIcon').setAttribute('href', '#' + icon);\n  $('statusLine').textContent = line;\n}\n\nfunction applyDevice(device) {\n  const state = device.state || {};\n  const stateKey = STATE_TEXT[state.state] ? state.state : 'UNKNOWN';\n  const online = !!device.online;\n  // JS chỉ đổi hai thuộc tính này; toàn bộ màu do CSS suy ra.\n  body.dataset.state = stateKey;\n  body.dataset.online = String(online);\n\n  const parts = [];\n  if (state.door) parts.push(state.door === 'open' ? 'cửa mở' : 'cửa đóng');\n  parts.push(online ? 'online' : 'offline');\n  if (typeof state.users === 'number') parts.push(state.users + ' thẻ');\n  if (stateKey === 'LOCKOUT' && state.lockout_remaining_ms > 0) parts.push('còn ' + Math.ceil(state.lockout_remaining_ms / 1000) + ' giây');\n  if (state.fail_count > 0) parts.push(state.fail_count + ' lần sai');\n  if (device.last_seen) parts.push('cập nhật ' + relative(device.last_seen));\n\n  if (!online) {\n    const last = stateKey !== 'UNKNOWN' ? ' · trạng thái cuối: ' + STATE_TEXT[stateKey].name.toLowerCase() : '';\n    setStatus('Mất kết nối thiết bị', 'i-offline', parts.join(' · ') + last);\n  } else {\n    setStatus(STATE_TEXT[stateKey].name, STATE_TEXT[stateKey].icon, parts.join(' · '));\n  }\n  $('deviceName').textContent = device.device_id || deviceId;\n  $('userCount').textContent = typeof state.users === 'number' ? state.users + ' thẻ đã đăng ký' : 'Chưa rõ số thẻ';\n}\n\nfunction applyNoDevice(reason) {\n  body.dataset.state = 'UNKNOWN';\n  body.dataset.online = 'false';\n  const waiting = pinnedId ? `Chờ thiết bị ${pinnedId} publish lên MQTT (đã ghim qua RFIDLOCK_DEVICE_ID)` : 'Chờ thiết bị publish lên MQTT';\n  setStatus(reason === 'api' ? 'Mất kết nối Node-RED' : 'Chưa có thiết bị', 'i-offline',\n    reason === 'api' ? 'Không gọi được /rfidlock/api/state — kiểm tra container Node-RED' : waiting);\n  $('deviceName').textContent = deviceId || pinnedId || '—';\n}\n\n// Đã ghim thì chỉ theo đúng thiết bị đó, không rơi sang thiết bị khác cùng prefix.\nfunction pickDevice(model) {\n  const devices = Object.values((model && model.devices) || {});\n  if (pinnedId) return devices.find(d => d.device_id === pinnedId) || null;\n  if (!devices.length) return null;\n  return devices.reduce((best, d) => (!best || (d.last_seen || 0) > (best.last_seen || 0)) ? d : best, null);\n}\n\n/* ---------- nhật ký: Map theo id, render theo diff ---------- */\nconst events = new Map();\nlet renderedCount = PAGE;\nlet firstRender = true;\nconst timeline = $('timeline');\nconst rowTpl = $('rowTpl');\n\nfunction eventId(item) {\n  const d = item.data;\n  const tail = (d && typeof d === 'object') ? (d.event_id || d.request_id || '') : '';\n  return item.received_at + ':' + item.kind + ':' + tail;\n}\n\nfunction mergeHistory(history) {\n  let added = 0;\n  for (const item of history || []) {\n    const id = eventId(item);\n    if (events.has(id)) continue;\n    events.set(id, { id, ...item });\n    added++;\n  }\n  if (added) {\n    // Lịch sử từ API đã theo thứ tự thời gian; sắp lại để phòng poll chồng nhau.\n    const sorted = [...events.values()].sort((a, b) => a.received_at - b.received_at);\n    events.clear();\n    for (const e of sorted.slice(-MAX_EVENTS)) events.set(e.id, e);\n  }\n  return added;\n}\n\nfunction buildRow(item) {\n  const li = rowTpl.content.firstElementChild.cloneNode(true);\n  const info = describe(item);\n  li.dataset.id = item.id;\n  li.dataset.kind = info.kind;\n  li.querySelector('.row__icon use').setAttribute('href', '#' + info.icon);\n  const time = li.querySelector('.row__time');\n  time.dateTime = new Date(item.received_at).toISOString();\n  time.textContent = absolute(item.received_at);\n  time.title = fmtFull.format(new Date(item.received_at));\n  li.querySelector('.row__text').innerHTML = info.html;   // info.html đã escape từng phần\n  li.querySelector('.row__json').textContent = JSON.stringify(item.data, null, 1);\n  return li;\n}\n\ntimeline.addEventListener('click', event => {\n  const toggle = event.target.closest('.row__toggle');\n  if (!toggle) return;\n  const pre = toggle.parentElement.querySelector('.row__json');\n  const open = pre.hidden;\n  pre.hidden = !open;\n  toggle.setAttribute('aria-expanded', String(open));\n});\n\nfunction renderTimeline(animateNew) {\n  const list = [...events.values()].slice(-renderedCount).reverse(); // mới nhất ở trên\n  const wanted = new Set(list.map(e => e.id));\n\n  for (const li of [...timeline.children]) {\n    if (li.classList.contains('row--skel') || !wanted.has(li.dataset.id)) li.remove();\n  }\n  const existing = new Map([...timeline.children].map(li => [li.dataset.id, li]));\n\n  let cursor = timeline.firstElementChild;\n  for (const item of list) {\n    const li = existing.get(item.id);\n    if (!li) {\n      const fresh = buildRow(item);\n      if (animateNew && !firstRender) {\n        fresh.classList.add('row--new');\n        fresh.addEventListener('animationend', () => fresh.classList.remove('row--new'), { once: true });\n      }\n      timeline.insertBefore(fresh, cursor);\n    } else if (li !== cursor) {\n      timeline.insertBefore(li, cursor);\n    } else {\n      cursor = cursor.nextElementSibling;\n    }\n  }\n\n  timeline.setAttribute('aria-busy', 'false');\n  $('logEmpty').hidden = events.size > 0;\n  $('moreBtn').hidden = events.size <= renderedCount;\n  $('logCount').textContent = events.size ? `${Math.min(renderedCount, events.size)} / ${events.size} sự kiện` : '';\n  firstRender = false;\n  refreshRowTimes();\n}\n\n// Dòng đầu hiện thời gian tương đối; dòng thứ hai trở đi tuyệt đối. Chỉ sửa textContent, không vẽ lại.\nfunction refreshRowTimes() {\n  const first = timeline.firstElementChild;\n  if (!first || first.classList.contains('row--skel')) return;\n  const firstItem = events.get(first.dataset.id);\n  const firstText = firstItem ? relative(firstItem.received_at) : '';\n  const firstTime = first.querySelector('.row__time');\n  if (firstTime.textContent !== firstText) firstTime.textContent = firstText;\n  const second = first.nextElementSibling;\n  if (second) {\n    const item = events.get(second.dataset.id);\n    const text = item ? absolute(item.received_at) : '';\n    const time = second.querySelector('.row__time');\n    if (time.textContent !== text) time.textContent = text;\n  }\n}\n\n$('moreBtn').addEventListener('click', () => {\n  renderedCount += PAGE;\n  renderTimeline(false);\n});\n\n/* ---------- lệnh + theo dõi ACK ---------- */\nconst pending = new Map(); // request_id -> { btn, timer, label }\nconst toast = $('toast');\nconst say = text => { toast.textContent = text; };\n\nfunction setBusy(btn, busy) {\n  if (busy) btn.dataset.busy = '1'; else delete btn.dataset.busy;\n}\nfunction markDone(btn, ok) {\n  const label = btn.querySelector('.btn__label');\n  const use = btn.querySelector('use');\n  const savedText = label.textContent;\n  const savedIcon = use.getAttribute('href');\n  label.textContent = ok ? 'Đã xác nhận' : 'Bị từ chối';\n  use.setAttribute('href', ok ? '#i-check' : '#i-reject');\n  btn.dataset.done = '1';\n  setTimeout(() => {\n    label.textContent = savedText;\n    use.setAttribute('href', savedIcon);\n    delete btn.dataset.done;\n  }, 1500);\n}\n\nfunction settle(requestId, ack) {\n  const entry = pending.get(requestId);\n  if (!entry) return;\n  clearTimeout(entry.timer);\n  pending.delete(requestId);\n  setBusy(entry.btn, false);\n  if (ack) {\n    const ok = ack.status === 'accepted';\n    markDone(entry.btn, ok);\n    say(`${ok ? 'ACK chấp nhận' : 'ACK từ chối'} ${CMD_VI[ack.command] || ack.command}: ${REASON_VI[ack.reason] || ack.reason || ''}`);\n    if (ok && ack.command === 'enroll') $('enrollPin').value = '';\n    if (ok && ack.command === 'revoke') $('revokeUid').value = '';\n  } else {\n    say('Chưa nhận ACK sau ' + ACK_TIMEOUT_MS / 1000 + ' giây — thiết bị có thể offline.');\n  }\n}\n\nasync function command(cmd, extra, btn) {\n  if (!deviceId) { say('Chưa có thiết bị để gửi lệnh.'); return; }\n  if (btn) setBusy(btn, true);\n  say('Đang gửi lệnh ' + (CMD_VI[cmd] || cmd) + '…');\n  try {\n    const response = await fetch('/rfidlock/api/command', {\n      method: 'POST', headers: { 'content-type': 'application/json' },\n      body: JSON.stringify({ device_id: deviceId, cmd, ...extra })\n    });\n    const result = await response.json();\n    if (!result.accepted) {\n      if (btn) setBusy(btn, false);\n      say('Node-RED từ chối: ' + (REASON_VI[result.error] || result.error || 'HTTP ' + response.status));\n      return;\n    }\n    say('Đã publish lệnh, chờ ACK ' + result.request_id);\n    if (btn) {\n      const timer = setTimeout(() => settle(result.request_id, null), ACK_TIMEOUT_MS);\n      pending.set(result.request_id, { btn, timer });\n    }\n  } catch (error) {\n    if (btn) setBusy(btn, false);\n    say('Lỗi gửi lệnh: ' + error.message);\n  }\n}\n\ndocument.querySelectorAll('.block button[data-cmd]:not(#unlockBtn)').forEach(btn => {\n  btn.addEventListener('click', () => command(btn.dataset.cmd, {}, btn));\n});\n\nconst confirmDlg = $('confirmDlg');\n$('unlockBtn').addEventListener('click', () => confirmDlg.showModal());\nconfirmDlg.addEventListener('close', () => {\n  if (confirmDlg.returnValue === 'confirm') command('unlock', {}, $('unlockBtn'));\n  confirmDlg.returnValue = '';\n});\n\n$('enrollForm').addEventListener('submit', event => {\n  event.preventDefault();\n  const form = event.currentTarget;\n  if (!form.reportValidity()) return;\n  command('enroll', { uid: $('enrollUid').value.trim().toUpperCase(), pin: $('enrollPin').value.trim() }, $('enrollBtn'));\n});\n$('revokeForm').addEventListener('submit', event => {\n  event.preventDefault();\n  const form = event.currentTarget;\n  if (!form.reportValidity()) return;\n  command('revoke', { uid: $('revokeUid').value.trim().toUpperCase() }, $('revokeBtn'));\n});\n\n/* ---------- poll ---------- */\nasync function refresh() {\n  let model;\n  try {\n    const response = await fetch('/rfidlock/api/state', { cache: 'no-store' });\n    if (!response.ok) throw new Error('HTTP ' + response.status);\n    model = await response.json();\n  } catch (error) {\n    applyNoDevice('api');\n    return;\n  }\n  pinnedId = String(model.pinned_device_id || '');\n  const device = pickDevice(model);\n  if (!device) { applyNoDevice('none'); renderTimeline(false); return; }\n  deviceId = device.device_id;\n  applyDevice(device);\n  // Khớp ACK qua history: hai lệnh trong cùng chu kỳ poll thì ACK đầu không bị ACK sau đè.\n  for (const item of device.history || []) {\n    if (item.kind === 'ack' && item.data && pending.has(item.data.request_id)) settle(item.data.request_id, item.data);\n  }\n  const added = mergeHistory(device.history);\n  if (added || firstRender) renderTimeline(true); else refreshRowTimes();\n}\n\nrefresh();\nsetInterval(refresh, POLL_MS);\n</script>\n</body>\n</html>\n",
+    "output": "str",
+    "x": 430,
+    "y": 460,
+    "wires": [
+      [
+        "http-dashboard-response-v3"
+      ]
+    ]
+  },
+  {
+    "id": "http-dashboard-response-v3",
+    "type": "http response",
+    "z": "flow-iot08-v3",
+    "name": "Dashboard response",
+    "statusCode": "",
+    "headers": {
+      "content-type": "text/html; charset=utf-8"
+    },
+    "x": 730,
+    "y": 460,
+    "wires": []
+  },
+  {
+    "id": "http-state-v3",
+    "type": "http in",
+    "z": "flow-iot08-v3",
+    "name": "GET application state",
+    "url": "/rfidlock/api/state",
+    "method": "get",
+    "upload": false,
+    "swaggerDoc": "",
+    "x": 170,
+    "y": 520,
+    "wires": [
+      [
+        "fn-state-api-v3"
+      ]
+    ]
+  },
+  {
+    "id": "fn-state-api-v3",
+    "type": "function",
+    "z": "flow-iot08-v3",
+    "name": "Read flow context",
+    "func": "\nmsg.headers = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' };\nconst model = flow.get('lockModel') || { devices: {}, updated_at: Date.now() };\n// Optional pin: the dashboard then follows this device only instead of whichever was seen last.\nmsg.payload = { ...model, pinned_device_id: env.get('RFIDLOCK_DEVICE_ID') || null };\nreturn msg;\n",
+    "outputs": 1,
+    "timeout": 0,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 430,
+    "y": 520,
+    "wires": [
+      [
+        "http-state-response-v3"
+      ]
+    ]
+  },
+  {
+    "id": "http-state-response-v3",
+    "type": "http response",
+    "z": "flow-iot08-v3",
+    "name": "JSON state response",
+    "statusCode": "",
+    "headers": {},
+    "x": 720,
+    "y": 520,
+    "wires": []
+  },
+  {
+    "id": "comment-down",
+    "type": "comment",
+    "z": "flow-iot08-v3",
+    "name": "TẦNG 4 → 3 → 2 → 1: downlink + ACK",
+    "info": "Dashboard phát lệnh; ESP32 trả ACK theo request_id.",
+    "x": 240,
+    "y": 590,
+    "wires": []
+  },
+  {
+    "id": "http-command-v3",
+    "type": "http in",
+    "z": "flow-iot08-v3",
+    "name": "POST remote command",
+    "url": "/rfidlock/api/command",
+    "method": "post",
+    "upload": false,
+    "swaggerDoc": "",
+    "x": 170,
+    "y": 650,
+    "wires": [
+      [
+        "fn-command-v3"
+      ]
+    ]
+  },
+  {
+    "id": "fn-command-v3",
+    "type": "function",
+    "z": "flow-iot08-v3",
+    "name": "Validate + HMAC + nonce + request_id",
+    "func": "\nconst body = (msg.payload && typeof msg.payload === 'object') ? msg.payload : {};\nconst command = String(body.cmd || '');\nconst deviceId = String(body.device_id || '');\nconst allowedCommands = ['unlock', 'clear_alarm', 'status', 'reset_failures', 'enroll', 'revoke'];\n\nfunction reject(reason, code = 400) {\n  msg.statusCode = code;\n  msg.headers = { 'content-type': 'application/json; charset=utf-8' };\n  msg.payload = { accepted: false, error: reason };\n  return [null, msg];\n}\n\nif (!allowedCommands.includes(command)) return reject('unsupported_command');\nconst model = flow.get('lockModel') || { devices: {} };\nconst device = model.devices[deviceId];\nif (!device) return reject('unknown_device', 404);\n\nconst uid = String(body.uid || '').toUpperCase();\nconst pin = String(body.pin || '');\nif (command === 'enroll' && (!/^[0-9A-F]{8,20}$/.test(uid) || uid.length % 2 || !/^\\d{4,8}$/.test(pin))) {\n  return reject('invalid_uid_or_pin');\n}\nif (command === 'revoke' && (!/^[0-9A-F]{8,20}$/.test(uid) || uid.length % 2)) {\n  return reject('invalid_uid');\n}\n\n// Pre-shared HMAC key. It never goes on the wire; only the signature does.\nconst commandSecret = env.get('RFIDLOCK_CMD_TOKEN');\nif (!commandSecret) return reject('server_misconfigured_missing_RFIDLOCK_CMD_TOKEN', 500);\n\nconst previousNonce = Number(flow.get('commandNonce') || 0);\nconst nonce = Math.max(Math.floor(Date.now() / 1000), previousNonce + 1);\nflow.set('commandNonce', nonce);\nconst requestId = deviceId + '-' + nonce + '-' + Math.random().toString(16).slice(2, 8);\nconst payload = { schema: 1, request_id: requestId, cmd: command, nonce };\nif (command === 'enroll') { payload.uid = uid; payload.pin = pin; }\nif (command === 'revoke') payload.uid = uid;\n// Sign exactly the fields that go on the wire (uid/pin the client sent for a command\n// that does not use them are dropped, not signed). Must match\n// verifyCommandSignature() in src/main.cpp byte for byte.\nconst signedMessage = [requestId, command, String(nonce), payload.uid || '', payload.pin || ''].join('|');\npayload.sig = crypto.createHmac('sha256', commandSecret).update(signedMessage).digest('hex');\n\nconst mqttMessage = {\n  topic: device.base + '/cmd',\n  payload: JSON.stringify(payload),\n  qos: 1,\n  retain: false\n};\nmsg.statusCode = 202;\nmsg.headers = { 'content-type': 'application/json; charset=utf-8' };\nmsg.payload = { accepted: true, request_id: requestId, device_id: deviceId, command };\nreturn [mqttMessage, msg];\n",
+    "outputs": 2,
+    "timeout": 0,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [
+      {
+        "var": "crypto",
+        "module": "crypto"
+      }
+    ],
+    "x": 460,
+    "y": 650,
+    "wires": [
+      [
+        "mqtt-out-v3",
+        "debug-command-v3"
+      ],
+      [
+        "http-command-response-v3"
+      ]
+    ]
+  },
+  {
+    "id": "mqtt-out-v3",
+    "type": "mqtt out",
+    "z": "flow-iot08-v3",
+    "name": "Downlink command",
+    "topic": "",
+    "qos": "",
+    "retain": "",
+    "respTopic": "",
+    "contentType": "",
+    "userProps": "",
+    "correl": "",
+    "expiry": "",
+    "broker": "mqtt-broker-v3",
+    "x": 760,
+    "y": 630,
+    "wires": []
+  },
+  {
+    "id": "debug-command-v3",
+    "type": "debug",
+    "z": "flow-iot08-v3",
+    "name": "Command metadata evidence",
+    "active": true,
+    "tosidebar": true,
+    "console": false,
+    "tostatus": false,
+    "complete": "topic",
+    "targetType": "msg",
+    "statusVal": "",
+    "statusType": "auto",
+    "x": 780,
+    "y": 680,
+    "wires": []
+  },
+  {
+    "id": "http-command-response-v3",
+    "type": "http response",
+    "z": "flow-iot08-v3",
+    "name": "HTTP 202 / validation error",
+    "statusCode": "",
+    "headers": {},
+    "x": 770,
+    "y": 730,
+    "wires": []
+  },
+  {
+    "id": "catch-v3",
+    "type": "catch",
+    "z": "flow-iot08-v3",
+    "name": "Catch flow errors",
+    "scope": null,
+    "uncaught": false,
+    "x": 160,
+    "y": 790,
+    "wires": [
+      [
+        "debug-error-v3"
+      ]
+    ]
+  },
+  {
+    "id": "debug-error-v3",
+    "type": "debug",
+    "z": "flow-iot08-v3",
+    "name": "Flow errors",
+    "active": true,
+    "tosidebar": true,
+    "console": false,
+    "tostatus": false,
+    "complete": "true",
+    "targetType": "full",
+    "statusVal": "",
+    "statusType": "auto",
+    "x": 400,
+    "y": 790,
+    "wires": []
+  }
+]

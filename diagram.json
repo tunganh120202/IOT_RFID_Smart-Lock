@@ -1,0 +1,137 @@
+{
+  "version": 1,
+  "author": "HUIT IoT - De tai 08",
+  "editor": "wokwi",
+  "parts": [
+    {
+      "type": "board-esp32-devkit-c-v4",
+      "id": "esp",
+      "top": 0,
+      "left": 0,
+      "attrs": {}
+    },
+    {
+      "type": "board-mfrc522",
+      "id": "rfid1",
+      "top": -329.05,
+      "left": 109.04,
+      "attrs": { "uid": "13:37:CA:FE" }
+    },
+    {
+      "type": "board-ssd1306",
+      "id": "oled1",
+      "top": -131.26,
+      "left": -172.57,
+      "attrs": {}
+    },
+    {
+      "type": "wokwi-membrane-keypad",
+      "id": "keypad1",
+      "top": 17.2,
+      "left": 188,
+      "attrs": {}
+    },
+    {
+      "type": "wokwi-slide-switch",
+      "id": "door1",
+      "top": 4.4,
+      "left": -198.5,
+      "attrs": {
+        "label": "DOOR: LEFT=CLOSED, RIGHT=OPEN",
+        "value": "",
+        "bounce": "1"
+      }
+    },
+    {
+      "type": "wokwi-relay-module",
+      "id": "relay1",
+      "top": -67,
+      "left": 182.4,
+      "attrs": { "transistor": "pnp" }
+    },
+    {
+      "type": "wokwi-led",
+      "id": "lockLed",
+      "top": -128.4,
+      "left": 368.6,
+      "attrs": { "color": "green", "label": "SOLENOID / UNLOCK" }
+    },
+    {
+      "type": "wokwi-led",
+      "id": "alarmLed",
+      "top": -176.4,
+      "left": 253.4,
+      "attrs": { "color": "red", "label": "ALARM" }
+    },
+    {
+      "type": "wokwi-resistor",
+      "id": "rLock",
+      "top": -34.45,
+      "left": 336,
+      "attrs": { "value": "220" }
+    },
+    {
+      "type": "wokwi-resistor",
+      "id": "rAlarm",
+      "top": -120.85,
+      "left": 144,
+      "attrs": { "value": "220" }
+    },
+    {
+      "type": "wokwi-buzzer",
+      "id": "bz1",
+      "top": 150,
+      "left": -195,
+      "attrs": { "volume": "0.1" }
+    },
+    {
+      "type": "wokwi-servo",
+      "id": "servo1",
+      "top": -110,
+      "left": 440,
+      "attrs": { "horn": "single", "hornColor": "#d33" }
+    }
+  ],
+  "connections": [
+    ["esp:TX", "$serialMonitor:RX", "", []],
+    ["esp:RX", "$serialMonitor:TX", "", []],
+    ["rfid1:3.3V", "esp:3V3", "red", []],
+    ["rfid1:GND", "esp:GND.1", "black", []],
+    ["rfid1:RST", "esp:27", "blue", []],
+    ["rfid1:MISO", "esp:19", "green", []],
+    ["rfid1:MOSI", "esp:23", "orange", []],
+    ["rfid1:SCK", "esp:18", "yellow", []],
+    ["rfid1:SDA", "esp:5", "violet", []],
+    ["oled1:VCC", "esp:3V3", "red", []],
+    ["oled1:GND", "esp:GND.2", "black", []],
+    ["oled1:SCL", "esp:22", "cyan", []],
+    ["oled1:SDA", "esp:21", "magenta", []],
+    ["door1:1", "esp:GND.3", "black", []],
+    ["door1:2", "esp:34", "gold", []],
+    ["door1:3", "esp:3V3", "red", []],
+    ["relay1:VCC", "esp:5V", "red", []],
+    ["relay1:GND", "esp:GND.1", "black", []],
+    ["relay1:IN", "esp:2", "green", []],
+    ["relay1:COM", "esp:5V", "red", []],
+    ["relay1:NO", "rLock:1", "green", []],
+    ["rLock:2", "lockLed:A", "green", []],
+    ["lockLed:C", "esp:GND.1", "black", []],
+    ["esp:15", "rAlarm:1", "red", []],
+    ["rAlarm:2", "alarmLed:A", "red", []],
+    ["alarmLed:C", "esp:GND.1", "black", []],
+    ["esp:17", "bz1:1", "orange", []],
+    ["bz1:2", "esp:GND.2", "black", []],
+    ["servo1:PWM", "esp:16", "brown", []],
+    ["servo1:V+", "esp:5V", "red", []],
+    ["servo1:GND", "esp:GND.1", "black", []],
+    ["keypad1:R1", "esp:13", "", []],
+    ["keypad1:R2", "esp:12", "", []],
+    ["keypad1:R3", "esp:14", "", []],
+    ["keypad1:R4", "esp:4", "", []],
+    ["keypad1:C1", "esp:32", "", []],
+    ["keypad1:C2", "esp:33", "", []],
+    ["keypad1:C3", "esp:25", "", []],
+    ["keypad1:C4", "esp:26", "", []]
+  ],
+  "dependencies": {}
+}

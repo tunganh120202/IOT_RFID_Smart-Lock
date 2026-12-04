@@ -1,0 +1,17 @@
+name: 'RFID Smart Lock boot smoke test'
+version: 1
+author: 'HUIT IoT topic 08'
+steps:
+  - wait-serial: '[BOOT] RFID Smart Lock v3 ready'
+  - wait-serial: '[TOPIC_ROOT] huit/iot08/rfidlock-v3-023fb2/'
+  # Relay active-low (LOCK_ACTIVE_LEVEL=LOW mo khoa): boot phai LOCKED nen relay nha, pin=HIGH.
+  - expect-pin:
+      part-id: esp
+      pin: 2
+      expected: 1
+  # LED canh bao (pin 15) phai tat luc boot binh thuong.
+  - expect-pin:
+      part-id: esp
+      pin: 15
+      expected: 0
+

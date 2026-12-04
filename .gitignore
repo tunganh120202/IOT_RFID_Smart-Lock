@@ -1,0 +1,7 @@
+.pio/
+.vscode/
+.env
+node_modules/
+*.log
+
+.env.local
